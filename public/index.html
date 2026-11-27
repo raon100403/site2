@@ -212,12 +212,15 @@
       vec2 imgUv(vec2 uv) { return (uv - 0.5) * uCover + 0.5; }
       vec2 asp(vec2 uv) { return vec2(uv.x * uRes.x / uRes.y, uv.y); }
 
+      // 스케치 진행도. 지울 때는 그리기를 거꾸로 돌려서, 마지막에 그은 선부터 선을 따라 거둬들인다
+      float sketchProgress() { return uDrawS * (1.0 - uEraseS); }
+
       // 윤곽선: 연필 끝이 선을 따라 지나간 곳까지만 보인다
-      float lineMask(vec2 iuv) {
+      float lineMask(vec2 iuv, float k) {
         const float SOFT = 0.004;
         vec4 m = texture2D(uTimeTex, iuv);
         float t = (m.g * 65280.0 + m.b * 255.0) / 65535.0;
-        float th = uDrawS * (1.0 + SOFT);
+        float th = k * (1.0 + SOFT);
         return 1.0 - smoothstep(th - SOFT, th, t);
       }
 
@@ -282,20 +285,19 @@
 
         // 연필 스케치: 윤곽선 + 어두운 곳의 빗금
         // 윤곽선을 다 따라 그려 갈 무렵부터 빗금이 들어간다
-        float hk = clamp((uDrawS - 0.45) / 0.55, 0.0, 1.0);
+        float sp = sketchProgress();
+        float hk = clamp((sp - 0.45) / 0.55, 0.0, 1.0);
         float wob = noise(px * 0.04) * 5.0;
         float p1 = (px.x + px.y) * 0.8 + wob;
         float p2 = (px.x - px.y * 1.3) * 0.7 - wob;
         float h1 = smoothstep(0.5, 0.95, sin(p1) * 0.5 + 0.5) * hatchMask(p1, (px.x - px.y) * 0.707, 5.0, hk);
         float h2 = smoothstep(0.5, 0.95, sin(p2) * 0.5 + 0.5) * hatchMask(p2, (px.x * 1.3 + px.y) * 0.61, 9.0, hk);
-        float dark = (1.0 - sk) * lineMask(iuv);
+        float dark = (1.0 - sk) * lineMask(iuv, sp);
         dark = max(dark, h1 * smoothstep(0.6, 0.2, lum) * 0.42);
         dark = max(dark, h2 * smoothstep(0.32, 0.05, lum) * 0.42);
         dark *= 0.75 + 0.5 * grain;
 
-        float goneS = strokeFade(vUv, uEraseS, vec2(0.82, 0.57), 3.0, 150.0, 3.0);
-        float sA = 1.0 - goneS;
-        vec3 col = mix(paper, PENCIL, clamp(dark, 0.0, 1.0) * 0.82 * sA);
+        vec3 col = mix(paper, PENCIL, clamp(dark, 0.0, 1.0) * 0.82);
 
         // 채색: 연필 위에 옅은 물감이 먼저 번지고, 이어서 원래 사진 색으로 차오른다
         float goneC = strokeFade(vUv, uEraseC, vec2(0.91, -0.41), 7.0, 260.0, 11.0);
@@ -587,7 +589,7 @@
       }
 
       if (phase === 'erase') {
-        // 채색의 붓질이 먼저 하나씩 옅어지고, 뒤따라 스케치 선이 하나씩 사라진다
+        // 채색의 붓질이 먼저 하나씩 옅어지고, 뒤따라 스케치 선이 그릴 때를 거꾸로 되감듯 선을 따라 사라진다
         tErase += dt / ERASE_MS;
         s.eraseC = clamp01(tErase / 0.6);
         s.eraseS = clamp01((tErase - 0.35) / 0.65);
