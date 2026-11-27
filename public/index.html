@@ -232,22 +232,24 @@
         return clamp(((k - start) / 0.25 - fract(pos)) * 20.0, 0.0, 1.0);
       }
 
-      // 물감이 번지듯 색이 퍼지는 순서
-      float paintMask(vec2 uv) {
-        float n = fbm(asp(uv) * 2.2 + uSeed * 3.1);
-        float sweep = uv.x * 0.6 + (1.0 - uv.y) * 0.4;
-        float field = sweep * 0.5 + n * 0.5;
-        return smoothstep(0.0, 0.22, uDrawC * 1.25 - field);
+      // 가운데로부터의 거리에 물 번진 듯한 얼룩을 더한 값. 가운데 0 → 모서리 1 (얼룩만큼 들쭉날쭉)
+      float radialField(vec2 uv) {
+        float d = length(asp(uv - 0.5)) / length(asp(vec2(0.5)));
+        return d + (fbm(asp(uv) * 3.0 + uSeed * 2.3) - 0.5) * 0.3;
       }
 
-      // 색이 지워지는 순서: 가운데부터 비워져서, 물 번진 듯 고르지 않은 가장자리가 바깥으로 퍼져 나간다.
+      // 색이 들어오는 순서: 바깥 가장자리부터 물감이 스며들어 가운데로 차오른다.
+      // 경계 앞쪽은 옅은 물감, 뒤쪽은 원래 색이 되도록 폭을 넉넉히 둔다
+      float paintMask(vec2 uv) {
+        float front = mix(1.2, -0.45, uDrawC);
+        return smoothstep(front, front + 0.25, radialField(uv));
+      }
+
+      // 색이 지워지는 순서: 가운데부터 비워져서, 고르지 않은 가장자리가 바깥으로 퍼져 나간다.
       // 반환값 0이면 그대로, 1이면 다 사라짐
       float clearMask(vec2 uv, float e) {
-        vec2 q = asp(uv - 0.5);
-        float d = length(q) / length(asp(vec2(0.5)));            // 가운데 0 → 모서리 1
-        float dn = d + (fbm(asp(uv) * 3.0 + uSeed * 2.3) - 0.5) * 0.3;
         float front = mix(-0.2, 1.35, e);
-        return 1.0 - smoothstep(front - 0.12, front, dn);
+        return 1.0 - smoothstep(front - 0.12, front, radialField(uv));
       }
     `;
 
