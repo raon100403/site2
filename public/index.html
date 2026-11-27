@@ -240,19 +240,14 @@
         return smoothstep(0.0, 0.22, uDrawC * 1.25 - field);
       }
 
-      // 지워지는 순서: 그림을 가는 선(획)들로 나누고, 획마다 제각각의 때에 서서히 옅어진다.
-      // dir: 획 방향, width: 획 굵기(px), len: 획 길이(px). 반환값 0이면 그대로, 1이면 다 사라짐
-      float strokeFade(vec2 uv, float e, vec2 dir, float width, float len, float salt) {
-        vec2 px = uv * uRes;
-        float along = dot(px, dir);
-        float across = dot(px, vec2(-dir.y, dir.x));
-        across += (noise(px * 0.012 + salt) - 0.5) * width * 3.0;   // 손으로 그은 듯 살짝 휘게
-        float line = floor(across / width);
-        float seg = floor(along / len + hash(vec2(line, salt)) * 7.0);
-        float r = hash(vec2(line * 1.37 + salt, seg * 2.11 + uSeed));
-        // 획마다 시작 시점이 다르고, 전체적으로는 오른쪽 위에서부터 조금 먼저 사라진다
-        float start = mix(r, 1.0 - (uv.x * 0.6 + uv.y * 0.4), 0.3) * 0.62;
-        return smoothstep(start, start + 0.38, e);
+      // 색이 지워지는 순서: 가운데부터 비워져서, 물 번진 듯 고르지 않은 가장자리가 바깥으로 퍼져 나간다.
+      // 반환값 0이면 그대로, 1이면 다 사라짐
+      float clearMask(vec2 uv, float e) {
+        vec2 q = asp(uv - 0.5);
+        float d = length(q) / length(asp(vec2(0.5)));            // 가운데 0 → 모서리 1
+        float dn = d + (fbm(asp(uv) * 3.0 + uSeed * 2.3) - 0.5) * 0.3;
+        float front = mix(-0.2, 1.35, e);
+        return 1.0 - smoothstep(front - 0.12, front, dn);
       }
     `;
 
@@ -300,7 +295,7 @@
         vec3 col = mix(paper, PENCIL, clamp(dark, 0.0, 1.0) * 0.82);
 
         // 채색: 연필 위에 옅은 물감이 먼저 번지고, 이어서 원래 사진 색으로 차오른다
-        float goneC = strokeFade(vUv, uEraseC, vec2(0.91, -0.41), 7.0, 260.0, 11.0);
+        float goneC = clearMask(vUv, uEraseC);
         float c = paintMask(vUv) * (1.0 - goneC);
         float wash = smoothstep(0.0, 0.5, c);
         float solid = smoothstep(0.35, 1.0, c);
@@ -589,7 +584,7 @@
       }
 
       if (phase === 'erase') {
-        // 채색의 붓질이 먼저 하나씩 옅어지고, 뒤따라 스케치 선이 그릴 때를 거꾸로 되감듯 선을 따라 사라진다
+        // 채색이 먼저 가운데부터 바깥으로 비워지고, 뒤따라 스케치 선이 그릴 때를 거꾸로 되감듯 선을 따라 사라진다
         tErase += dt / ERASE_MS;
         s.eraseC = clamp01(tErase / 0.6);
         s.eraseS = clamp01((tErase - 0.35) / 0.65);
