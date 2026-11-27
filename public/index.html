@@ -157,7 +157,7 @@
     const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     const ERASE_MS = 2400;  // 채색 지우기 → 스케치 지우기
-    const DRAW_MS = 2800;   // 스케치 → 채색
+    const DRAW_MS = 4200;   // 스케치 → 채색 (선을 따라 그리는 데 시간이 더 든다)
     const clamp01 = v => Math.min(Math.max(v, 0), 1);
     const easeInOut = t => t * t * (3 - 2 * t);
 
@@ -193,6 +193,7 @@
       uniform float uSeed;
       uniform sampler2D uColorTex;
       uniform sampler2D uSketchTex;
+      uniform sampler2D uTimeTex;   // 픽셀마다 연필이 도착하는 때 (G·B 두 채널에 16비트로)
 
       const vec3 PENCIL = vec3(0.22, 0.22, 0.25);
 
@@ -211,24 +212,21 @@
       vec2 imgUv(vec2 uv) { return (uv - 0.5) * uCover + 0.5; }
       vec2 asp(vec2 uv) { return vec2(uv.x * uRes.x / uRes.y, uv.y); }
 
-      // 연필이 지그재그로 왕복하며 왼쪽 위에서 오른쪽 아래로 훑고 지나가는 순서
-      float sketchMask(vec2 uv) {
-        const float BANDS = 6.0;
-        vec2 d = vec2(0.82, 0.57);               // 연필 선 방향
-        vec2 n = vec2(0.57, -0.82);              // 띠가 넘어가는 방향
-        vec2 c = uv - 0.5;
-        float along = dot(c, d);
-        float acrossRaw = dot(c, n);
-        float across = acrossRaw * 0.72 + 0.5 + (noise(asp(uv) * 5.0 + uSeed) - 0.5) * 0.06
-                     + (noise(asp(uv) * 45.0) - 0.5) * 0.025;
-        float b = clamp(across, 0.0, 0.999) * BANDS;
-        float bi = floor(b);
-        float al = along * 0.72 + 0.5;
-        if (mod(bi, 2.0) > 0.5) al = 1.0 - al;
-        float field = (bi + al) / BANDS;
-        // 선 한 가닥 한 가닥이 들쭉날쭉 나아가도록
-        field += noise(vec2(acrossRaw * uRes.y * 0.3, along * 3.0) + uSeed) * 0.06;
-        return smoothstep(0.0, 0.035, uDrawS * 1.14 - field);
+      // 윤곽선: 연필 끝이 선을 따라 지나간 곳까지만 보인다
+      float lineMask(vec2 iuv) {
+        const float SOFT = 0.004;
+        vec4 m = texture2D(uTimeTex, iuv);
+        float t = (m.g * 65280.0 + m.b * 255.0) / 65535.0;
+        float th = uDrawS * (1.0 + SOFT);
+        return 1.0 - smoothstep(th - SOFT, th, t);
+      }
+
+      // 빗금: 짧은 획마다 제각각의 때에, 획 방향을 따라 그어진다
+      float hatchMask(float phase, float alongPx, float salt, float k) {
+        float line = floor(phase / 6.2832);
+        float pos = alongPx / 90.0 + hash(vec2(line, salt)) * 5.0;
+        float start = hash(vec2(line + salt, floor(pos))) * 0.75;
+        return clamp(((k - start) / 0.25 - fract(pos)) * 20.0, 0.0, 1.0);
       }
 
       // 물감이 번지듯 색이 퍼지는 순서
@@ -283,16 +281,20 @@
         paper *= 1.0 - 0.1 * pow(length(vUv - 0.5) * 1.3, 3.0);
 
         // 연필 스케치: 윤곽선 + 어두운 곳의 빗금
+        // 윤곽선을 다 따라 그려 갈 무렵부터 빗금이 들어간다
+        float hk = clamp((uDrawS - 0.45) / 0.55, 0.0, 1.0);
         float wob = noise(px * 0.04) * 5.0;
-        float h1 = smoothstep(0.5, 0.95, sin((px.x + px.y) * 0.8 + wob) * 0.5 + 0.5);
-        float h2 = smoothstep(0.5, 0.95, sin((px.x - px.y * 1.3) * 0.7 - wob) * 0.5 + 0.5);
-        float dark = 1.0 - sk;
+        float p1 = (px.x + px.y) * 0.8 + wob;
+        float p2 = (px.x - px.y * 1.3) * 0.7 - wob;
+        float h1 = smoothstep(0.5, 0.95, sin(p1) * 0.5 + 0.5) * hatchMask(p1, (px.x - px.y) * 0.707, 5.0, hk);
+        float h2 = smoothstep(0.5, 0.95, sin(p2) * 0.5 + 0.5) * hatchMask(p2, (px.x * 1.3 + px.y) * 0.61, 9.0, hk);
+        float dark = (1.0 - sk) * lineMask(iuv);
         dark = max(dark, h1 * smoothstep(0.6, 0.2, lum) * 0.42);
         dark = max(dark, h2 * smoothstep(0.32, 0.05, lum) * 0.42);
         dark *= 0.75 + 0.5 * grain;
 
         float goneS = strokeFade(vUv, uEraseS, vec2(0.82, 0.57), 3.0, 150.0, 3.0);
-        float sA = sketchMask(vUv) * (1.0 - goneS);
+        float sA = 1.0 - goneS;
         vec3 col = mix(paper, PENCIL, clamp(dark, 0.0, 1.0) * 0.82 * sA);
 
         // 채색: 연필 위에 옅은 물감이 먼저 번지고, 이어서 원래 사진 색으로 차오른다
@@ -349,12 +351,12 @@
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-    function texture(source) {
+    function texture(source, filter = gl.LINEAR) {
       const t = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       return t;
@@ -402,13 +404,136 @@
       const soft = boxBlur(boxBlur(gray, w, h, r), w, h, r);
 
       // 주변보다 어두운 곳만 선으로 남긴다 (컬러 닷지 방식)
+      const lines = new Float32Array(w * h);
       for (let i = 0; i < gray.length; i++) {
         const line = clamp01((1 - gray[i] / Math.max(soft[i], 0.02) - 0.035) * 4.5);
+        lines[i] = line;
         const v = Math.round((1 - Math.pow(line, 0.8)) * 255);
         px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = v;
         px[i * 4 + 3] = 255;
       }
       ctx.putImageData(data, 0, 0);
+      return { canvas: c, lines, w, h };
+    }
+
+    // ---------- 스케치 → 연필이 지나가는 순서 ----------
+    // 이어진 선 덩어리 하나를 '획' 하나로 보고, 획의 한쪽 끝에서 선을 따라 퍼져 나간 거리를
+    // 연필이 그 픽셀에 닿는 때로 삼는다. 연필 여러 자루가 획을 나눠 맡아 동시에 그린다.
+    function makeTimeMap(lines, w, h) {
+      const N = w * h;
+      const HANDS = 5;      // 동시에 그리는 연필 수
+      const LIFT = 12;      // 획 사이에 연필을 드는 시간 (선 길이 px 단위)
+      const on = new Uint8Array(N);
+      for (let i = 0; i < N; i++) on[i] = lines[i] > 0.12 ? 1 : 0;
+
+      const comp = new Int32Array(N).fill(-1);
+      const dist = new Int32Array(N);
+      const scratch = new Int32Array(N);
+      const seen = new Int32Array(N);
+      const queue = new Int32Array(N);
+      let stamp = 0;
+
+      // 선 위로만 8방향 너비 우선 탐색. 마지막으로 꺼낸 픽셀이 가장 먼 픽셀이다.
+      function bfs(seed, out, label) {
+        stamp++;
+        let head = 0, tail = 0;
+        queue[tail++] = seed; seen[seed] = stamp; out[seed] = 0;
+        let p = seed;
+        while (head < tail) {
+          p = queue[head++];
+          if (label >= 0) comp[p] = label;
+          const x = p % w, y = (p - x) / w, d = out[p] + 1;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = y + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx;
+              if ((!dx && !dy) || nx < 0 || nx >= w) continue;
+              const q = ny * w + nx;
+              if (on[q] && seen[q] !== stamp) { seen[q] = stamp; out[q] = d; queue[tail++] = q; }
+            }
+          }
+        }
+        return p;
+      }
+
+      const strokes = [];
+      for (let i = 0; i < N; i++) {
+        if (!on[i] || comp[i] >= 0) continue;
+        const id = strokes.length;
+        const a = bfs(i, scratch, id);   // 아무 데서나 출발해 가장 먼 곳 = 획의 한쪽 끝
+        const b = bfs(a, dist, -1);      // 그 끝에서 다시 퍼지며 거리를 잰다
+        strokes.push({ ax: a % w, ay: (a / w) | 0, bx: b % w, by: (b / w) | 0, len: dist[b] + 1, start: 0 });
+      }
+
+      // 긴 획부터 연필마다 하나씩 잡고, 이후로는 손이 빈 연필이 지금 위치에서 가장 가까운 획을 이어 그린다
+      const order = strokes.map((_, i) => i).sort((p, q) => strokes[q].len - strokes[p].len);
+      const left = new Set(order);
+      const hands = [];
+      for (let k = 0; k < Math.min(HANDS, order.length); k++) {
+        const st = strokes[order[k]];
+        left.delete(order[k]);
+        st.start = 0;
+        hands.push({ free: st.len + LIFT, x: st.bx, y: st.by });
+      }
+      while (left.size) {
+        let hand = hands[0];
+        for (const hd of hands) if (hd.free < hand.free) hand = hd;
+        let best = -1, bestD = Infinity;
+        for (const i of left) {
+          const st = strokes[i];
+          const d = (st.ax - hand.x) ** 2 + (st.ay - hand.y) ** 2;
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        const st = strokes[best];
+        left.delete(best);
+        st.start = hand.free;
+        hand.free += st.len + LIFT;
+        hand.x = st.bx; hand.y = st.by;
+      }
+      const total = Math.max(1, ...hands.map(hd => hd.free - LIFT));
+
+      // 선 픽셀의 때. 선 가장자리의 옅은 픽셀은 가까운 선 픽셀의 때를 물려받는다.
+      let t = new Float32Array(N).fill(2);
+      for (let i = 0; i < N; i++) {
+        if (comp[i] >= 0) t[i] = Math.min(1, (strokes[comp[i]].start + dist[i] + 1) / total);
+      }
+      for (let pass = 0; pass < 3; pass++) {
+        const next = t.slice();
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const i = y * w + x;
+            if (t[i] <= 1) continue;
+            let m = 2;
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = y + dy;
+              if (ny < 0 || ny >= h) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = x + dx;
+                if (nx < 0 || nx >= w) continue;
+                const v = t[ny * w + nx];
+                if (v < m) m = v;
+              }
+            }
+            next[i] = m;
+          }
+        }
+        t = next;
+      }
+
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(w, h);
+      const px = img.data;
+      for (let i = 0; i < N; i++) {
+        const v = Math.round(Math.min(t[i], 1) * 65535);
+        px[i * 4] = 0;
+        px[i * 4 + 1] = v >> 8;
+        px[i * 4 + 2] = v & 255;
+        px[i * 4 + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
       return c;
     }
 
@@ -478,8 +603,8 @@
       } else if (phase === 'draw') {
         // 스케치가 먼저 그려지고, 이어서 색이 입혀진다
         tDraw += dt / DRAW_MS;
-        s.drawS = clamp01(tDraw / 0.55);
-        s.drawC = easeInOut(clamp01((tDraw - 0.45) / 0.55));
+        s.drawS = clamp01(tDraw / 0.62);   // 일정한 속도로 (연필 속도가 일정하도록)
+        s.drawC = easeInOut(clamp01((tDraw - 0.58) / 0.42));
         if (tDraw >= 1) phase = 'idle';
         dirty = true;
       }
@@ -500,14 +625,29 @@
       gl.uniform1f(u.uSeed, seed);
       gl.uniform1i(u.uColorTex, 0);
       gl.uniform1i(u.uSketchTex, 1);
+      gl.uniform1i(u.uTimeTex, 2);
+    }
+
+    // 연필 순서 지도는 계산이 무거워서 필요할 때 한 번만 만든다
+    function timeTex(i) {
+      const ph = photos[i];
+      if (!ph.time) {
+        // 인코딩된 값이라 이웃 픽셀과 섞이면 안 된다 → NEAREST
+        ph.time = texture(makeTimeMap(ph.sk.lines, ph.sk.w, ph.sk.h), gl.NEAREST);
+        ph.sk = null;
+      }
+      return ph.time;
     }
 
     function render() {
       const ph = photos[shown];
+      const time = timeTex(shown);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, ph.color);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, ph.sketch);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, time);
 
       // 종이 + 스케치 + 채색
       gl.clearColor(0, 0, 0, 0);
@@ -537,17 +677,25 @@
     // ---------- 시작 ----------
     Promise.all(imgs.map(img => img.decode ? img.decode().catch(() => {}) : Promise.resolve()))
       .then(() => {
-        photos = imgs.map(img => ({
-          color: texture(img),
-          sketch: texture(makeSketch(img)),
-          aspect: img.naturalWidth / img.naturalHeight,
-        }));
+        photos = imgs.map(img => {
+          const sk = makeSketch(img);
+          return {
+            color: texture(img),
+            sketch: texture(sk.canvas),
+            sk,
+            time: null,
+            aspect: img.naturalWidth / img.naturalHeight,
+          };
+        });
         resize();
         readScroll();
         shown = target;
         setBg(shown);
+        timeTex(shown);
         last = performance.now();
         requestAnimationFrame(frame);
+        // 나머지 사진의 순서 지도는 첫 그림이 그려지는 동안 하나씩 만들어 둔다
+        photos.forEach((_, i) => setTimeout(() => timeTex(i), 300 + i * 120));
       })
       .catch(err => {
         // file:// 로 직접 열면 브라우저가 사진 픽셀 읽기를 막아서 여기로 온다
